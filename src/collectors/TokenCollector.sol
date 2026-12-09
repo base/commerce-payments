@@ -1,78 +1,78 @@
-// SPDX-License-Identifier: MIT
+MIT
 pragma solidity ^0.8.28;
 
+import {SpendPermissionManager} from "spend-permissions/SpendPermissionManager.sol";
+import {MagicSpend} from "magicspend/MagicSpend.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+import {TokenCollector} from "./TokenCollector.sol";
 import {AuthCaptureEscrow} from "../AuthCaptureEscrow.sol";
 
-/// @title TokenCollector
+/// @title SpendPermissionPaymentCollector
 ///
-/// @notice Abstract contract for shared token collector utilities
+/// @notice Collect payments using Spend Permissions
 ///
 /// @author Coinbase (https://github.com/base/commerce-payments)
-abstract contract TokenCollector {
-    /// @notice Type differentiation between payment and refund collection flows
-    enum CollectorType {
-        Payment,
-        Refund
-    }
+contract SpendPermissionPaymentCollector is TokenCollector {
+    /// @inheritdoc TokenCollector
+    TokenCollector.CollectorType public constant override collectorType = TokenCollector.CollectorType.Payment;
 
-    /// @notice AuthCaptureEscrow singleton
-    AuthCaptureEscrow public immutable authCaptureEscrow;
+    /// @notice SpendPermissionManager singleton
+    SpendPermissionManager public immutable spendPermissionManager;
 
-    /// @notice Call sender is not AuthCaptureEscrow
-    error OnlyAuthCaptureEscrow();
+    /// @notice Spend permission approval failed
+    error SpendPermissionApprovalFailed();
 
     /// @notice Constructor
     ///
     /// @param authCaptureEscrow_ AuthCaptureEscrow singleton that calls to collect tokens
-    constructor(address authCaptureEscrow_) {
-        authCaptureEscrow = AuthCaptureEscrow(authCaptureEscrow_);
+    /// @param spendPermissionManager_ SpendPermissionManager singleton
+    constructor(address authCaptureEscrow_, address spendPermissionManager_) TokenCollector(authCaptureEscrow_) {
+        spendPermissionManager = SpendPermissionManager(payable(spendPermissionManager_));
     }
 
-    /// @notice Pull tokens from payer to escrow using token collector-specific authorization logic
+    /// @inheritdoc TokenCollector
     ///
-    /// @param paymentInfo Payment info struct
-    /// @param tokenStore Address to collect tokens into
-    /// @param amount Amount of tokens to pull
-    /// @param collectorData Data to pass to the token collector
-    function collectTokens(
-        AuthCaptureEscrow.PaymentInfo calldata paymentInfo,
-        address tokenStore,
-        uint256 amount,
-        bytes calldata collectorData
-    ) external {
-        if (msg.sender != address(authCaptureEscrow)) revert OnlyAuthCaptureEscrow();
-        _collectTokens(paymentInfo, tokenStore, amount, collectorData);
-    }
-
-    /// @notice Get the type of token collector
-    ///
-    /// @return CollectorType Type of token collector
-    function collectorType() external view virtual returns (CollectorType);
-
-    /// @notice Pull tokens from payer to escrow using token collector-specific authorization logic
-    ///
-    /// @param paymentInfo Payment info struct
-    /// @param tokenStore Address to collect tokens into
-    /// @param amount Amount of tokens to pull
-    /// @param collectorData Data to pass to the token collector
+    /// @dev Supports Spend Permission approval signatures and MagicSpend WithdrawRequests (both optional)
     function _collectTokens(
         AuthCaptureEscrow.PaymentInfo calldata paymentInfo,
         address tokenStore,
         uint256 amount,
         bytes calldata collectorData
-    ) internal virtual;
+    ) internal override {
+        address token = paymentInfo.token;
+        SpendPermissionManager.SpendPermission memory permission = SpendPermissionManager.SpendPermission({
+            account: paymentInfo.payer,
+            spender: address(this),
+            token: token,
+            allowance: uint160(paymentInfo.maxAmount),
+            period: type(uint48).max,
+            start: 0,
+            end: paymentInfo.preApprovalExpiry,
+            salt: uint256(_getHashPayerAgnostic(paymentInfo)),
+            extraData: hex""
+        });
 
-    /// @notice Get hash for PaymentInfo with null payer address
-    ///
-    /// @param paymentInfo PaymentInfo struct with non-null payer address
-    ///
-    /// @return hash Hash of PaymentInfo with payer replaced with zero address
-    function _getHashPayerAgnostic(AuthCaptureEscrow.PaymentInfo memory paymentInfo) internal view returns (bytes32) {
-        address payer = paymentInfo.payer;
-        paymentInfo.payer = address(0);
-        bytes32 hashPayerAgnostic = authCaptureEscrow.getHash(paymentInfo);
-        // Proactively setting payer back to original value covers accidental bugs if memory location is then used elsewhere
-        paymentInfo.payer = payer;
-        return hashPayerAgnostic;
+        (bytes memory signature, bytes memory encodedWithdrawRequest) = abi.decode(collectorData, (bytes, bytes));
+
+        // Approve spend permission with signature if provided
+        if (signature.length > 0) {
+            bool approved = spendPermissionManager.approveWithSignature(permission, signature);
+            if (!approved) revert SpendPermissionApprovalFailed();
+        }
+
+        // Transfer tokens into collector, first using a MagicSpend WithdrawRequest if provided
+        if (encodedWithdrawRequest.length == 0) {
+            spendPermissionManager.spend(permission, uint160(amount));
+        } else {
+            MagicSpend.WithdrawRequest memory withdrawRequest =
+                abi.decode(encodedWithdrawRequest, (MagicSpend.WithdrawRequest));
+            spendPermissionManager.spendWithWithdraw(permission, uint160(amount), withdrawRequest);
+        }
+
+        // Transfer tokens from collector to token store
+        SafeERC20.safeTransfer(IERC20(token), tokenStore, amount);
     }
 }
+
